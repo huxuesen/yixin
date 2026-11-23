@@ -18,7 +18,7 @@ captured header exactly.
 import base64
 import hashlib
 import json
-import random
+import secrets
 import string
 import time
 
@@ -56,7 +56,7 @@ def build_authorization(token, secret, method, query=None, data=None,
                         selected_system=None):
     """Build a fresh Authorization header (native-app 4-part form)."""
     ts = str(int(time.time() * 1000))
-    rand = "".join(random.choice(_ALPHABET) for _ in range(16))
+    rand = "".join(secrets.choice(_ALPHABET) for _ in range(16))
     sp = _sp(method, query, data)
     # native app omits selectedSystem -> 4 parts
     md5 = hashlib.md5("".join([token, ts, rand, sp, secret]).encode("utf-8")

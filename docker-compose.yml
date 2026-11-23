@@ -7,5 +7,11 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      - SECRET_KEY=${SECRET_KEY:-change-me-to-a-random-string}
+      # SECRET_KEY is REQUIRED and has no default: the app refuses to start
+      # without it. Generate one with:
+      #   python3 -c "import secrets; print(secrets.token_hex(32))"
+      # and keep the same value across restarts, or every login is lost.
+      # Never ship a fixed public default here: anyone who knows it can
+      # forge a login session cookie.
+      - SECRET_KEY=${SECRET_KEY}
       - HOSPITAL_BASE=https://lysdsrmyy-net.msunhis.com

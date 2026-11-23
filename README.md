@@ -24,7 +24,7 @@ iPhone 浏览器打开就能用，不用带两个手机。
 token 注入 `sessionStorage`，再补一个 `yxplugin` 桥接 shim，
 让原版页面在普通浏览器里能正常登录、正常跳转。
 
-密码只用于本次登录，不保存；只保存 token + 用户信息在服务端会话里。
+密码只用于本次登录，不保存。登录状态（医院 token、secret、用户信息、医院 Cookie）存在 Flask 签名 session cookie 里（签名防篡改、不加密、HttpOnly），并注入 H5 的 sessionStorage——原版 H5 需要在浏览器里用 token 调接口，所以 token 本来就在浏览器端。只读由代理强制：见下。
 
 ## 关键发现（2026-11-20 实测）
 
@@ -83,6 +83,13 @@ SECRET_KEY=换成一个随机字符串 gunicorn -w 2 -b 0.0.0.0:8080 app:app
 - `crypto.py` — 登录密码 AES 加密
 - `auth.py` — 每次请求的 Authorization 生成
 - `h5proxy.py` — 原版 H5 反向代理（注入 token/桥接 shim/静态缓存/Brotli/菜单回退/打印组件拦截）
+
+## 安全（只读 v1）
+
+- **只读由代理强制**：代理只放行已知查询接口（`find*`/`get*`/`query*`/`list*`/`check*`/`is*` 等读操作 + 静态文件），执行/取消/退款/保存等写操作一律返回 403。PUT/DELETE/PATCH 直接拒绝。点 H5 里的「执行」按钮不会真的执行。
+- **代理要求登录**：所有代理请求先校验 Flask 登录，未登录返回 401。浏览器传来的 Cookie 不转发给医院，只用登录会话里的医院 Cookie；医院返回的 Set-Cookie 也不透传回浏览器。
+- **SECRET_KEY 必须显式设置**：没设就拒绝启动（不设默认密钥）。换密钥会让所有人掉线，部署后别改。
+- **会话**：见上，Flask 签名 cookie（HttpOnly），token 也在 H5 的 sessionStorage 里。
 - `compress_cache.py` — 静态缓存预压缩（Brotli/gzip）
 - `menu-10052.json` — 抓到的原版菜单（findMenuById 回退用）
 - `static/index.html` — 登录页与身份页

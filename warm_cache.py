@@ -2,12 +2,12 @@
 """Pre-warm the H5 static-asset disk cache at Docker build time.
 
 A fresh container starts with an empty cache, so the first H5 open has to
-fetch the 10.7MB main bundle from the hospital AND serve it uncompressed
-(10.7MB) to the browser -- that is the slow first open. This script
+fetch the 10.7MB main bundle from the hospital and compress it on the spot
+in the request (fast quality, still a few seconds of CPU). This script
 downloads the big static assets once, saves them under the same
 sha256(path) cache names h5proxy.py uses, and pre-compresses them
 (Brotli q11 + gzip -9), so even the first request serves the small
-(2.6MB) Brotli copy from local disk.
+(2.6MB) Brotli copy from local disk with no on-demand compression.
 
 The main bundle / CSS filenames carry a content hash, so they are
 discovered by parsing rmsApp/index.html at build time instead of being
@@ -88,6 +88,26 @@ def fetch(path, sess):
     return r.content
 
 
+def warm_one(path):
+    """Download one asset, save it, and pre-compress it. Returns its size
+    in bytes, or None on failure. Safe to run concurrently: the cache
+    writes are atomic and each file has its own name. A fresh Session
+    per file (no shared jar) keeps threads independent."""
+    try:
+        sess = requests.Session()
+        data = fetch(path, sess)
+    except Exception as e:
+        print(f"  SKIP {path}: {e}")
+        return None
+    if data is None:
+        return None
+    cf = cache_file(path)
+    atomic_write(cf, data)
+    compress(cf, data)
+    print(f"  cached {path} ({len(data)} bytes)")
+    return len(data)
+
+
 def main():
     os.makedirs(CACHE_DIR, exist_ok=True)
     sess = requests.Session()
@@ -106,23 +126,22 @@ def main():
     except Exception as e:
         print(f"index.html fetch failed ({e}), using hardcoded list only")
     seen, done, total = set(), 0, 0
+    unique = []
     for path in paths:
         if path in seen:
             continue
         seen.add(path)
-        try:
-            data = fetch(path, sess)
-        except Exception as e:
-            print(f"  SKIP {path}: {e}")
-            continue
-        if data is None:
-            continue
-        cf = cache_file(path)
-        atomic_write(cf, data)
-        compress(cf, data)
-        total += len(data)
-        done += 1
-        print(f"  cached {path} ({len(data)} bytes)")
+        unique.append(path)
+    # Concurrent: the assets are independent, and serial download made the
+    # warm take the sum of all download+compress times. 4 workers is a
+    # balance (downloads are I/O-bound; Brotli releases the GIL while it
+    # works, so compression parallelises too).
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for size in ex.map(warm_one, unique):
+            if size is not None:
+                done += 1
+                total += size
     print(f"warm_cache: {done} files, {total} bytes -> {CACHE_DIR}")
 
 

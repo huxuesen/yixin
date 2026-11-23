@@ -80,22 +80,26 @@ def _atomic_write(path, data):
     os.replace(tmp, path)
 
 
-def _write_compressed(cache_file, data):
-    """Write <file>.br (Brotli q11) and <file>.gz (gzip -9) next to a
-    cached asset, when the compressed form is meaningfully smaller.
-    Best-effort: failures are swallowed so caching never breaks."""
+def _write_compressed(cache_file, data, br_quality=11, gz_level=9):
+    """Write <file>.br (Brotli) and <file>.gz (gzip) next to a cached
+    asset, when the compressed form is meaningfully smaller. Best-effort:
+    failures are swallowed so caching never breaks.
+    br_quality/gz_level: 11/9 for the offline warm (best ratio, slow);
+    6/6 for on-the-fly compression inside a request -- q11 on the 10MB
+    bundle costs seconds of CPU in the request path, q6 is ~10x faster
+    for a slightly larger file."""
     if len(data) < 1024:
         return
     try:
         import brotli
-        br = brotli.compress(data, quality=11)
+        br = brotli.compress(data, quality=br_quality)
         if len(br) < len(data) * 0.9:
             _atomic_write(cache_file + ".br", br)
     except Exception:
         pass
     try:
         import gzip
-        gz = gzip.compress(data, compresslevel=9)
+        gz = gzip.compress(data, compresslevel=gz_level)
         if len(gz) < len(data) * 0.9:
             _atomic_write(cache_file + ".gz", gz)
     except Exception:
@@ -127,16 +131,63 @@ PROXY_PREFIXES = (
 )
 
 # Hop-by-hop / request headers we do not forward to the hospital.
+# "cookie" is dropped on purpose: the browser must never be able to inject
+# its own cookies into a proxied request. Only the login session's hospital
+# cookies (passed in as `cookies`) are attached.
 DROP_REQ_HEADERS = {
     "host", "connection", "keep-alive", "proxy-connection",
     "te", "trailer", "transfer-encoding", "upgrade",
-    "content-length",
+    "content-length", "cookie",
 }
 # Response headers we do not forward back to the browser.
+# "set-cookie" is dropped on purpose: the hospital's session cookies must
+# stay server-side (in the login session), not be stored by the browser.
 DROP_RESP_HEADERS = {
     "connection", "keep-alive", "transfer-encoding",
-    "content-encoding", "content-length",
+    "content-encoding", "content-length", "set-cookie",
 }
+
+# ---------------------------------------------------------------------------
+# Read-only enforcement.
+# The proxied H5 is the hospital's original app, so its buttons can trigger
+# write operations (execute / cancel / refund / save / ...) if the user taps
+# them. v1 is read-only by agreement, so the proxy only forwards known read
+# operations and rejects everything else with 403. Reads in this codebase
+# are GET/POST and their operation names start with a read verb; writes use
+# POST/PUT/DELETE/PATCH with operation names like exe/cancel/refund/save.
+# ---------------------------------------------------------------------------
+# Operation names (last path segment) that are reads but do not start with
+# a read verb below.
+READ_OPS = {"batchGetStringConfig"}
+# Read-verb prefixes for operation names. Covers every read the H5 actually
+# calls (verified against the proxy access log + the bundle's API surface):
+# findItemExeList, findTherapyListForStatistics, findMenuById,
+# getConfigByCode, getHospitalById, getLogoByDomainOrIp, querySwitchStatus,
+# findRmsDictUserByUserSysId, findTherapistList, likePatList,
+# findPatChargeList, findWarningByRmsPatIdList, checkPatScale,
+# isHaveTreatmentRecordData, isQualityControlByItemId, getYxConfiglist,
+# getMenuList, checkIsUpdateAppByVersion.
+READ_VERBS = ("find", "get", "query", "list", "check", "search",
+              "count", "load", "is", "has", "like")
+# Static file types: always allowed (public files, e.g. rmsApp/version.json
+# and the hashed bundle/CSS/JS/images/fonts).
+STATIC_EXTS = (".js", ".css", ".json", ".png", ".jpg", ".jpeg", ".gif",
+                ".svg", ".woff", ".woff2", ".ttf", ".otf", ".ico", ".map",
+                ".html", ".txt", ".xml")
+
+
+def _is_read_request(path, method):
+    """True if a proxied request is a read (or a static file)."""
+    if method in ("PUT", "DELETE", "PATCH"):
+        return False
+    if any(path.startswith(p) for p in _STATIC_PREFIXES):
+        return True
+    if path.lower().endswith(STATIC_EXTS):
+        return True
+    op = path.rstrip("/").rsplit("/", 1)[-1]
+    if op in READ_OPS:
+        return True
+    return op.startswith(READ_VERBS)
 
 _session = requests.Session()
 _session.headers.update({
@@ -169,6 +220,15 @@ def proxy_to_hospital(path, cookies=None):
     must attach them -- without them the hospital's openresty answers 405
     on the authenticated config/data endpoints.
     """
+    # Read-only enforcement (v1 scope). Reject write operations before
+    # anything is forwarded: a tap on the H5's 执行 / 取消 / 退款 buttons
+    # must not reach the hospital.
+    if not _is_read_request(path, request.method):
+        return Response(
+            json.dumps({"ok": False,
+                        "message": "只读版本：该操作未开放（写操作已禁用）"},
+                       ensure_ascii=False),
+            status=403, mimetype="application/json")
     # Skip the 8MB print component (msun-print-view). The H5 loads it at
     # startup via initMsunPrintView() -- but ONLY in a plain browser. The
     # native 医信 App skips it (skipInYixin: the UA contains yx_, so the
@@ -225,6 +285,12 @@ def proxy_to_hospital(path, cookies=None):
     headers = _forward_headers(request.headers)
     if cookies:
         headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    # The shared Session keeps a cookie jar: the hospital's Set-Cookie
+    # would accumulate there and be sent on the NEXT user's proxied
+    # request (cross-user cookie leak). Sync workers handle one request
+    # at a time, so clearing the jar here is safe. (The per-user hospital
+    # cookies are attached explicitly via the Cookie header above.)
+    _session.cookies.clear()
     try:
         r = _session.request(
             method=request.method,
@@ -248,9 +314,32 @@ def proxy_to_hospital(path, cookies=None):
             os.makedirs(STATIC_CACHE_DIR, exist_ok=True)
             content = r.content
             _atomic_write(cache[0], content)
-            _write_compressed(cache[0], content)
+            # Compress on the spot (fast quality in the request path:
+            # q11 on the 10MB bundle costs seconds of CPU) and serve the
+            # compressed bytes when the browser accepts them, so a
+            # first-time visitor never downloads the 10.7MB original --
+            # and never caches it as immutable. (The offline warm keeps
+            # using q11 for the best ratio; it overwrites the .br later.)
+            _write_compressed(cache[0], content, br_quality=6, gz_level=6)
             headers["Cache-Control"] = "public, max-age=31536000, immutable"
             headers["Access-Control-Allow-Origin"] = "*"
+            headers["Vary"] = "Accept-Encoding"
+            # The hospital's Content-Length is the ORIGINAL size; drop it
+            # so Flask computes the length of the bytes we actually send.
+            for k in list(headers):
+                if k.lower() == "content-length":
+                    del headers[k]
+            enc = request.headers.get("Accept-Encoding", "")
+            if "br" in enc and os.path.exists(cache[0] + ".br"):
+                with open(cache[0] + ".br", "rb") as f:
+                    data = f.read()
+                headers["Content-Encoding"] = "br"
+                return Response(data, status=200, headers=headers)
+            if "gzip" in enc and os.path.exists(cache[0] + ".gz"):
+                with open(cache[0] + ".gz", "rb") as f:
+                    data = f.read()
+                headers["Content-Encoding"] = "gzip"
+                return Response(data, status=200, headers=headers)
             return Response(content, status=200, headers=headers)
         except Exception:
             pass

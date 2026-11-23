@@ -3,16 +3,21 @@
 Backend-for-frontend: the browser talks only to this service; this service
 calls the hospital APIs server-side (handles AES login, fresh per-request
 Authorization, compact JSON). The password is used once at login and never
-stored; only the session token + user context are kept server-side.
+stored. The login state (hospital token + user context + hospital cookies)
+lives in Flask's signed session cookie (signed, not encrypted, HttpOnly) and
+is also seeded into the H5's sessionStorage, because the original H5 needs
+the token in the browser to call its APIs.
+
+Read-only is enforced in the proxy (h5proxy.py): only known read endpoints
+are forwarded; write operations (execute / cancel / refund / save / ...) are
+rejected with 403.
 
 Run: docker compose up -d   (qwenpaw, port 8080)
 Access (Tailscale): http://<qwenpaw-tailscale-ip>:8080  (or http://qwenpaw:8080
 from a device on the tailnet)
 """
 import datetime
-import json
 import os
-import secrets
 
 from flask import Flask, jsonify, redirect, request, send_from_directory, session
 
@@ -20,7 +25,19 @@ import yixin_client as yc
 from h5proxy import PROXY_PREFIXES, boot_from_session, proxy_to_hospital, serve_rmsapp_index
 
 app = Flask(__name__, static_folder="static", static_url_path="")
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+# SECRET_KEY signs the login session cookie. It MUST be set explicitly:
+# a missing key used to silently fall back to a random one (invalidating
+# every login on each restart), and docker-compose used to ship a public
+# fixed default ("change-me-to-a-random-string") that anyone could use to
+# forge a session. Refuse to start without it.
+_secret_key = os.environ.get("SECRET_KEY")
+if not _secret_key:
+    raise RuntimeError(
+        "SECRET_KEY is not set. Set a fixed random SECRET_KEY "
+        "(e.g. python3 -c 'import secrets; print(secrets.token_hex(32))') "
+        "before starting; the login cookie is signed with it, and changing "
+        "it logs everyone out.")
+app.secret_key = _secret_key
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -107,7 +124,10 @@ def api_therapy():
         return err
     date = request.args.get("date") or datetime.date.today().isoformat()
     tab = request.args.get("tab") or "pending"
-    page = int(request.args.get("page") or 1)
+    try:
+        page = max(1, int(request.args.get("page") or 1))
+    except ValueError:
+        page = 1
     try:
         data = yc.therapy_list(sess, date, pending=(tab != "done"),
                                page_num=page, page_size=10)
@@ -164,16 +184,24 @@ def rmsapp_index():
     return serve_rmsapp_index(boot_from_session(sess))
 
 
-def _proxy_cookies():
-    """Hospital session cookies for the logged-in user (or None)."""
-    sess = _sess()
-    return sess.cookies if sess else None
-
-
 @app.route("/rmsApp/<path:subpath>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 def rmsapp_assets(subpath):
+    # Every proxied request requires a login. Without this, an
+    # unauthenticated client could have requests forwarded to the hospital
+    # (the hospital would reject data calls without the session cookies,
+    # but the proxy must not be an open relay).
+    sess, err = _need_login()
+    if err:
+        return err
     return proxy_to_hospital("rmsApp/" + subpath,
-                             cookies=_proxy_cookies())
+                             cookies=sess.cookies)
+
+
+def _proxy_view(subpath, _p):
+    sess, err = _need_login()
+    if err:
+        return err
+    return proxy_to_hospital(_p + "/" + subpath, cookies=sess.cookies)
 
 
 for _prefix in PROXY_PREFIXES:
@@ -182,22 +210,9 @@ for _prefix in PROXY_PREFIXES:
     app.add_url_rule(
         f"/{_prefix}/<path:subpath>",
         endpoint=f"proxy_{_prefix}",
-        view_func=lambda subpath, _p=_prefix: proxy_to_hospital(
-            _p + "/" + subpath, cookies=_proxy_cookies()),
+        view_func=lambda subpath, _p=_prefix: _proxy_view(subpath, _p),
         methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
     )
-
-
-@app.route("/__diag", methods=["POST"])
-def diag():
-    """Browser-side diagnostics from the proxied H5 (no secrets)."""
-    try:
-        data = request.get_json(force=True, silent=True) or {}
-        with open("/root/yixin-web/diag.log", "a") as f:
-            f.write(json.dumps(data, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":

@@ -18,14 +18,19 @@ Verified against live captures (2026-11-20):
 """
 import hashlib
 import json
-import random
+import os
 import string
 import time
 import urllib.parse
 
 import requests
 
-HOSPITAL_BASE = "https://lysdsrmyy-net.msunhis.com"
+# Single source of truth for the hospital origin. Read from the
+# HOSPITAL_BASE env var so deployments can override it; app.py and
+# h5proxy.py both use this constant, so the env var now actually takes
+# effect everywhere (it used to be read in app.py but ignored here).
+HOSPITAL_BASE = os.environ.get(
+    "HOSPITAL_BASE", "https://lysdsrmyy-net.msunhis.com")
 RMS_BASE = HOSPITAL_BASE + "/msun-rehabilitation-app-rms"
 SERVER_BASE = HOSPITAL_BASE + "/msun-his-app-yixin-server"
 
