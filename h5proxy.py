@@ -148,46 +148,16 @@ DROP_RESP_HEADERS = {
 }
 
 # ---------------------------------------------------------------------------
-# Read-only enforcement.
-# The proxied H5 is the hospital's original app, so its buttons can trigger
-# write operations (execute / cancel / refund / save / ...) if the user taps
-# them. v1 is read-only by agreement, so the proxy only forwards known read
-# operations and rejects everything else with 403. Reads in this codebase
-# are GET/POST and their operation names start with a read verb; writes use
-# POST/PUT/DELETE/PATCH with operation names like exe/cancel/refund/save.
+# Operation allowlist (removed 2026-11-29).
+# The proxy used to enforce read-only (plus an EXECUTE_OPS allowlist added
+# 2026-11-29 morning). The user then decided 全部放行 (2026-11-29
+# afternoon): every proxied request is now forwarded to the hospital, so
+# execute / cancel / refund / save / modify all work from the web H5.
+# The login check in app.py still runs first (unauthenticated -> 401), and
+# the cookie isolation (client Cookie not forwarded, hospital Set-Cookie
+# not passed back) is unchanged. The old READ_OPS / EXECUTE_OPS /
+# READ_VERBS / _is_read_request allowlist was deleted with this change.
 # ---------------------------------------------------------------------------
-# Operation names (last path segment) that are reads but do not start with
-# a read verb below.
-READ_OPS = {"batchGetStringConfig"}
-# Read-verb prefixes for operation names. Covers every read the H5 actually
-# calls (verified against the proxy access log + the bundle's API surface):
-# findItemExeList, findTherapyListForStatistics, findMenuById,
-# getConfigByCode, getHospitalById, getLogoByDomainOrIp, querySwitchStatus,
-# findRmsDictUserByUserSysId, findTherapistList, likePatList,
-# findPatChargeList, findWarningByRmsPatIdList, checkPatScale,
-# isHaveTreatmentRecordData, isQualityControlByItemId, getYxConfiglist,
-# getMenuList, checkIsUpdateAppByVersion.
-READ_VERBS = ("find", "get", "query", "list", "check", "search",
-              "count", "load", "is", "has", "like")
-# Static file types: always allowed (public files, e.g. rmsApp/version.json
-# and the hashed bundle/CSS/JS/images/fonts).
-STATIC_EXTS = (".js", ".css", ".json", ".png", ".jpg", ".jpeg", ".gif",
-                ".svg", ".woff", ".woff2", ".ttf", ".otf", ".ico", ".map",
-                ".html", ".txt", ".xml")
-
-
-def _is_read_request(path, method):
-    """True if a proxied request is a read (or a static file)."""
-    if method in ("PUT", "DELETE", "PATCH"):
-        return False
-    if any(path.startswith(p) for p in _STATIC_PREFIXES):
-        return True
-    if path.lower().endswith(STATIC_EXTS):
-        return True
-    op = path.rstrip("/").rsplit("/", 1)[-1]
-    if op in READ_OPS:
-        return True
-    return op.startswith(READ_VERBS)
 
 _session = requests.Session()
 _session.headers.update({
@@ -220,15 +190,9 @@ def proxy_to_hospital(path, cookies=None):
     must attach them -- without them the hospital's openresty answers 405
     on the authenticated config/data endpoints.
     """
-    # Read-only enforcement (v1 scope). Reject write operations before
-    # anything is forwarded: a tap on the H5's 执行 / 取消 / 退款 buttons
-    # must not reach the hospital.
-    if not _is_read_request(path, request.method):
-        return Response(
-            json.dumps({"ok": False,
-                        "message": "只读版本：该操作未开放（写操作已禁用）"},
-                       ensure_ascii=False),
-            status=403, mimetype="application/json")
+    # All operations are forwarded (user decision 2026-11-29: 全部放行).
+    # The login check in app.py still runs first (unauthenticated -> 401),
+    # so only a logged-in user's own requests reach the hospital.
     # Skip the 8MB print component (msun-print-view). The H5 loads it at
     # startup via initMsunPrintView() -- but ONLY in a plain browser. The
     # native 医信 App skips it (skipInYixin: the UA contains yx_, so the

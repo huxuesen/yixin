@@ -1,4 +1,4 @@
-"""yixin-web: 医信 (RMS 康复) read-only web front-end for iPhone.
+"""yixin-web: 医信 (RMS 康复) web front-end for iPhone.
 
 Backend-for-frontend: the browser talks only to this service; this service
 calls the hospital APIs server-side (handles AES login, fresh per-request
@@ -8,9 +8,10 @@ lives in Flask's signed session cookie (signed, not encrypted, HttpOnly) and
 is also seeded into the H5's sessionStorage, because the original H5 needs
 the token in the browser to call its APIs.
 
-Read-only is enforced in the proxy (h5proxy.py): only known read endpoints
-are forwarded; write operations (execute / cancel / refund / save / ...) are
-rejected with 403.
+All operations are forwarded by the proxy (h5proxy.py) since 2026-11-29
+(user decision: 全部放行). The proxy used to enforce read-only; now
+execute / cancel / refund / save / ... all reach the hospital. The login
+check still runs first (unauthenticated -> 401).
 
 Run: docker compose up -d   (qwenpaw, port 8080)
 Access (Tailscale): http://<qwenpaw-tailscale-ip>:8080  (or http://qwenpaw:8080
